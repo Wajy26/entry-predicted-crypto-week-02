@@ -28,9 +28,11 @@
 //   - End of race (2027-01-04T21:54Z): no new entries after 18:54Z,
 //     targets taper to half from 19:54Z, flatten from 20:54Z so the
 //     deadline reading sees locked-in cash equity.
-//   - Fill-count guard: from 2027-01-02, if window fills + open legs
-//     project under 11, small $200 BTC perp round trips (one leg per
-//     tick) keep the >=10 window-fills gate met without churn.
+//   - Fill-count guard: while window fills are under 11 and the book is
+//     flat, small $200 BTC perp round trips (one leg per tick) keep the
+//     >=10 window-fills gate met without churn, so a quiet week with no
+//     stretched major still qualifies. It stops for good at 11 fills and
+//     never opens while a strategy position is on.
 //
 // Every race order carries client_order_id "mf1.<commit8>.<n>" with n a
 // persistent monotonic counter (state file), satisfying the repo-to-tape
@@ -58,7 +60,6 @@ const RACE_END = Date.parse('2027-01-04T21:54:00Z');
 const NO_ENTRY_AFTER = Date.parse('2027-01-04T18:54:00Z');
 const TAPER_AFTER = Date.parse('2027-01-04T19:54:00Z');
 const FLATTEN_AFTER = Date.parse('2027-01-04T20:54:00Z');
-const FILL_GUARD_FROM = Date.parse('2027-01-02T00:00:00Z');
 const CAP_FRAC = 0.04; // max equity fraction per symbol
 const TOTAL_CAP = 0.12;
 const LOOK = 96; // hourly closes in the z-score window
@@ -322,10 +323,11 @@ class Bot {
       }
     }
 
-    // Fill-count guard: from Jan 2, small BTC perp round trips if fills +
-    // open legs project under 11. One leg per tick, never while flattening.
+    // Fill-count guard: while fills are under 11 and the book is flat,
+    // small BTC perp round trips, one leg per tick, never while
+    // flattening or in the no-entry window. Stops for good at 11 fills.
     const openLegs = [...positions.values()].filter((p) => p.qty !== 0).length;
-    if (now >= FILL_GUARD_FROM && !flattening && !noEntry && this.state.fills + openLegs < 11) {
+    if (!flattening && !noEntry && this.state.fills < 11 && (this.state.guard || openLegs === 0)) {
       const sym = SYMBOLS[0];
       const pos = positions.get(sym);
       if (this.state.guard) {

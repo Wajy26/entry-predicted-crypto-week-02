@@ -65,8 +65,10 @@ lottery.
   taper to half from 19:54Z, flatten from 20:54Z so the 21:54Z
   deadline reading sees locked-in cash.
 - **Fill-count guard** — clipped entries/exits normally clear the
-  10-fill gate; from Jan 2 the bot runs small $200 BTC perp round
-  trips if fills + open legs project under 11.
+  10-fill gate; while fills are under 11 and the book is flat, the bot
+  runs small $200 BTC perp round trips (one leg per tick) so a quiet
+  week with no stretched major still qualifies. It stops for good at
+  11 fills and never opens while a strategy position is on.
 
 ## Layout
 
