@@ -71,6 +71,34 @@ const MIN_DELTA_USD = 60; // ignore dust rebalances below this notional
 const STOP_FRAC = 0.025; // hard stop, fraction of position notional
 const DAY_STOP = 0.01; // flatten + halt at -1% on the UTC day
 const PEAK_STOP = 0.015; // flatten + halt at -1.5% from peak
+// Venue qty steps per symbol (Hyperliquid szDecimals: BTC 5, ETH 4,
+// SOL 2). A qty that is not a multiple is refused HTTP 422
+// qty_increment (measured 2026-12-29 on BTC-PERP, increment 0.00001),
+// so every qty order is floored to its step before sending. If the
+// venue ever refuses with a different step, the bot learns it from the
+// refusal, persists it in the state file, and retries the same clip.
+const QTY_INCREMENTS = {
+  'BTC-PERP.HYPERLIQUID': 0.00001,
+  'ETH-PERP.HYPERLIQUID': 0.0001,
+  'SOL-PERP.HYPERLIQUID': 0.01,
+};
+
+/** Floor a qty down to a whole multiple of the venue step; 0 if below one step. */
+export function floorQtyToIncrement(qty, increment) {
+  if (!(qty > 0) || !(increment > 0)) return 0;
+  // The epsilon absorbs binary float error on exact multiples
+  // (0.00407 / 0.00001 === 406.99999999999994, which must floor to 407).
+  const steps = Math.floor(qty / increment + 1e-9);
+  return steps > 0 ? steps * increment : 0;
+}
+
+/** Parse the venue step out of a qty_increment refusal, or null. */
+export function parseQtyIncrement(message) {
+  const m = /"increment"\s*:\s*"([0-9]*\.?[0-9]+)"/.exec(message ?? '')
+    ?? /steps of ([0-9]*\.?[0-9]+)/.exec(message ?? '');
+  const inc = m ? Number(m[1]) : NaN;
+  return inc > 0 ? inc : null;
+}
 
 function requiredEnv(name) {
   const v = process.env[name]?.trim();
@@ -179,25 +207,43 @@ class Bot {
     return accepted;
   }
 
+  qtyIncrement(symbol) {
+    return Number(this.state.qtyIncrements?.[symbol]) || QTY_INCREMENTS[symbol] || 0.00001;
+  }
+
   /**
    * Send one clip toward a USD delta (signed: +buy / -sell), halving on a
    * volume-cap refusal. Buys use notional; sells use qty at the reference
-   * price (a sell may open/add a short or reduce a long — same wire form).
-   * Returns USD actually sent (clip size), 0 if skipped.
+   * price (a sell may open/add a short or reduce a long — same wire form),
+   * floored to the symbol's venue qty step and skipped when the floored
+   * qty is zero. A qty_increment refusal teaches the bot the real step
+   * (persisted in state) and the same clip is retried once floored to it.
+   * Returns USD actually sent, 0 if skipped.
    */
   async clipUsd(symbol, deltaUsd, price) {
     let clip = Math.min(Math.abs(deltaUsd), CLIP_USD);
-    for (let attempt = 0; attempt < 4 && clip >= 30; attempt++) {
+    for (let attempt = 0; attempt < 6 && clip >= 30; attempt++) {
       try {
         if (deltaUsd > 0) {
           await this.placeOrder({ symbol, side: 'buy', type: 'market', notional: clip.toFixed(2) });
-        } else {
-          const qty = clip / price;
-          if (!(qty > 0)) return 0;
-          await this.placeOrder({ symbol, side: 'sell', type: 'market', qty: qty.toFixed(8) });
+          return clip;
         }
-        return clip;
+        const qty = floorQtyToIncrement(clip / price, this.qtyIncrement(symbol));
+        if (!(qty > 0)) {
+          log(`${symbol} clip $${clip.toFixed(0)} skipped: qty below venue step ${this.qtyIncrement(symbol)}`);
+          return 0;
+        }
+        await this.placeOrder({ symbol, side: 'sell', type: 'market', qty: qty.toFixed(8) });
+        return qty * price;
       } catch (err) {
+        if (/qty_increment/.test(err.message)) {
+          const inc = parseQtyIncrement(err.message);
+          if (!inc || inc === this.qtyIncrement(symbol)) throw err;
+          log(`${symbol} qty_increment refusal: learning venue step ${inc}, retrying clip`);
+          this.state.qtyIncrements = { ...(this.state.qtyIncrements ?? {}), [symbol]: inc };
+          this.saveState();
+          continue;
+        }
         if (!/volume_cap/.test(err.message)) throw err;
         log(`${symbol} clip $${clip.toFixed(0)} refused volume_cap, halving`);
         clip /= 2;
@@ -206,6 +252,17 @@ class Bot {
     }
     log(`${symbol} clip skipped: below $30 after volume-cap halvings`);
     return 0;
+  }
+
+  /** Close a dust position (< MIN_DELTA_USD) at its exact floored qty. */
+  async closeDust(symbol, posQty) {
+    const qty = floorQtyToIncrement(Math.abs(posQty), this.qtyIncrement(symbol));
+    if (!(qty > 0)) {
+      log(`${symbol} dust qty ${posQty} below venue step ${this.qtyIncrement(symbol)}, cannot sweep`);
+      return;
+    }
+    log(`${symbol} sweeping dust position qty=${posQty}`);
+    await this.placeOrder({ symbol, side: posQty > 0 ? 'sell' : 'buy', type: 'market', qty: qty.toFixed(8) });
   }
 
   /** Move toward a signed USD target in clips; returns clips sent. */
@@ -313,6 +370,16 @@ class Bot {
         }
         if (targetUsd !== 0 && pos.qty === 0 && grossUsd + Math.abs(delta) > equity * TOTAL_CAP) {
           log(`${symbol}: gross exposure cap ${TOTAL_CAP} reached, skipped`);
+          continue;
+        }
+        // Dust left by floored clips / partial fills is below the
+        // rebalance threshold, so it would sit forever and block the
+        // fill-count guard (which needs a flat book). Sweep it at its
+        // exact qty once the strategy wants flat, or when a fresh
+        // stretch would want a real entry next tick.
+        if (pos.qty !== 0 && Math.abs(heldUsd) < MIN_DELTA_USD
+          && (targetUsd === 0 || (z !== null && Math.abs(z) > Z_ENTRY))) {
+          await this.closeDust(symbol, pos.qty);
           continue;
         }
         if (Math.abs(delta) >= MIN_DELTA_USD) {

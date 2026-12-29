@@ -57,7 +57,11 @@ lottery.
 
 - **Clips** — at most $100 per order, 4 per symbol per 10-minute tick,
   halved on a volume-cap refusal; far below the 25%-of-equity order
-  rule, and partial touch fills ramp exposure gradually.
+  rule, and partial touch fills ramp exposure gradually. Qty orders are
+  floored to the venue step per symbol (BTC 0.00001, ETH 0.0001, SOL
+  0.01; a `qty_increment` refusal teaches the bot the real step and the
+  clip retries), and dust left by floored clips is swept at its exact
+  qty so the book can go flat. Unit tests: `node --test node/bot.test.mjs`.
 - **Stops** — hard stop per position at -2.5% of its notional; daily
   loss stop -1% and peak drawdown halt -1.5% (flatten, no re-entry
   that UTC day).
